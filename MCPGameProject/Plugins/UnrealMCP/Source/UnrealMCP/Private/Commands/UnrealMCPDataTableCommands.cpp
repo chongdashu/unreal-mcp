@@ -9,6 +9,7 @@
 #include "Commands/UnrealMCPCommonUtils.h"
 #include "Editor.h"
 #include "Subsystems/AssetEditorSubsystem.h"
+#include "Engine/Engine.h"
 
 FUnrealMCPDataTableCommands::FUnrealMCPDataTableCommands()
 {
@@ -45,7 +46,15 @@ TSharedPtr<FJsonObject> FUnrealMCPDataTableCommands::HandleCommand(const FString
     {
         return HandleDeleteDataTableRows(Params);
     }
-    
+    else if (CommandType == TEXT("get_datatable_metadata"))
+    {
+        return HandleGetDataTableMetadata(Params);
+    }
+    else if (CommandType == TEXT("set_datatable_metadata"))
+    {
+        return HandleSetDataTableMetadata(Params);
+    }
+
     return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown DataTable command: %s"), *CommandType));
 }
 
@@ -159,14 +168,27 @@ TSharedPtr<FJsonObject> FUnrealMCPDataTableCommands::HandleCreateDataTable(const
     
     UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Successfully created DataTable asset at: '%s'"), *NewDataTable->GetPathName());
 
-    // Set description metadata using UMetaData
+    // Set description metadata using UE5.6 compatible API
     if (NewDataTable && !Description.IsEmpty())
     {
-        UMetaData* MetaData = NewDataTable->GetOutermost()->GetMetaData();
-        if (MetaData)
+        // Use UE5.6 recommended EditorAssetLibrary API to set metadata
+        // Note: SetMetadataTag returns void in UE5.6, so we don't check return value
+        UEditorAssetLibrary::SetMetadataTag(NewDataTable, FName(TEXT("Description")), Description);
+        UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Set description metadata: '%s'"), *Description);
+
+        // Also set Comments metadata, which is commonly used description field in UE editor
+        UEditorAssetLibrary::SetMetadataTag(NewDataTable, FName(TEXT("Comments")), Description);
+        UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Set Comments metadata: '%s'"), *Description);
+
+        // Verify metadata was set successfully
+        FString VerifyDescription = UEditorAssetLibrary::GetMetadataTag(NewDataTable, FName(TEXT("Description")));
+        if (!VerifyDescription.IsEmpty())
         {
-            MetaData->SetValue(NewDataTable, FName(TEXT("Description")), *Description);
-            UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Added description metadata: '%s'"), *Description);
+            UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Metadata verification successful: '%s'"), *VerifyDescription);
+        }
+        else
+        {
+            UE_LOG(LogTemp, Warning, TEXT("MCP DataTable: Metadata verification failed"));
         }
     }
 
@@ -710,4 +732,122 @@ TSharedPtr<FJsonObject> FUnrealMCPDataTableCommands::RowToJson(const UDataTable*
     }
 
     return ResultObj;
-} 
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPDataTableCommands::HandleGetDataTableMetadata(const TSharedPtr<FJsonObject>& Params)
+{
+    // Get DataTable metadata functionality
+    FString DataTableName;
+    if (!Params->TryGetStringField(TEXT("datatable_name"), DataTableName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'datatable_name' parameter"));
+    }
+
+    UDataTable* DataTable = FindDataTable(DataTableName);
+    if (!DataTable)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("DataTable not found: %s"), *DataTableName));
+    }
+
+    // Get all metadata
+    TMap<FName, FString> AllMetadata = UEditorAssetLibrary::GetMetadataTagValues(DataTable);
+
+    TSharedPtr<FJsonObject> MetadataObj = MakeShared<FJsonObject>();
+    for (const auto& MetadataPair : AllMetadata)
+    {
+        MetadataObj->SetStringField(MetadataPair.Key.ToString(), MetadataPair.Value);
+    }
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetStringField(TEXT("datatable_name"), DataTableName);
+    ResultObj->SetStringField(TEXT("datatable_path"), DataTable->GetPathName());
+    ResultObj->SetObjectField(TEXT("metadata"), MetadataObj);
+
+    UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Retrieved metadata for DataTable '%s', %d tags total"), *DataTableName, AllMetadata.Num());
+
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPDataTableCommands::HandleSetDataTableMetadata(const TSharedPtr<FJsonObject>& Params)
+{
+    // Set DataTable metadata functionality
+    FString DataTableName;
+    if (!Params->TryGetStringField(TEXT("datatable_name"), DataTableName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'datatable_name' parameter"));
+    }
+
+    if (!Params->HasField(TEXT("metadata")))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'metadata' parameter"));
+    }
+
+    UDataTable* DataTable = FindDataTable(DataTableName);
+    if (!DataTable)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("DataTable not found: %s"), *DataTableName));
+    }
+
+    TSharedPtr<FJsonObject> MetadataObj = Params->GetObjectField(TEXT("metadata"));
+    TArray<FString> SuccessfulTags;
+    TArray<FString> FailedTags;
+
+    // Iterate through all metadata to be set
+    for (const auto& MetadataPair : MetadataObj->Values)
+    {
+        FString TagName = MetadataPair.Key;
+        FString TagValue;
+
+        if (MetadataPair.Value->TryGetString(TagValue))
+        {
+            // SetMetadataTag returns void in UE5.6, so we verify success after setting
+            UEditorAssetLibrary::SetMetadataTag(DataTable, FName(*TagName), TagValue);
+
+            // Verify setting was successful
+            FString VerifyValue = UEditorAssetLibrary::GetMetadataTag(DataTable, FName(*TagName));
+            if (VerifyValue == TagValue)
+            {
+                SuccessfulTags.Add(TagName);
+                UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Successfully set metadata tag '%s' = '%s'"), *TagName, *TagValue);
+            }
+            else
+            {
+                FailedTags.Add(TagName);
+                UE_LOG(LogTemp, Warning, TEXT("MCP DataTable: Failed to set metadata tag '%s' = '%s' (verify value: '%s')"), *TagName, *TagValue, *VerifyValue);
+            }
+        }
+        else
+        {
+            FailedTags.Add(TagName);
+            UE_LOG(LogTemp, Warning, TEXT("MCP DataTable: Metadata value is not string type: '%s'"), *TagName);
+        }
+    }
+
+    // Save asset to ensure metadata persistence
+    bool bSaved = UEditorAssetLibrary::SaveAsset(DataTable->GetPathName(), false);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetStringField(TEXT("datatable_name"), DataTableName);
+
+    TArray<TSharedPtr<FJsonValue>> SuccessfulTagsJson;
+    for (const FString& Tag : SuccessfulTags)
+    {
+        SuccessfulTagsJson.Add(MakeShared<FJsonValueString>(Tag));
+    }
+    ResultObj->SetArrayField(TEXT("successful_tags"), SuccessfulTagsJson);
+
+    TArray<TSharedPtr<FJsonValue>> FailedTagsJson;
+    for (const FString& Tag : FailedTags)
+    {
+        FailedTagsJson.Add(MakeShared<FJsonValueString>(Tag));
+    }
+    ResultObj->SetArrayField(TEXT("failed_tags"), FailedTagsJson);
+    ResultObj->SetBoolField(TEXT("asset_saved"), bSaved);
+
+    UE_LOG(LogTemp, Display, TEXT("MCP DataTable: Metadata setting completed, successful: %d, failed: %d, asset saved: %s"),
+           SuccessfulTags.Num(), FailedTags.Num(), bSaved ? TEXT("Yes") : TEXT("No"));
+
+    return ResultObj;
+}

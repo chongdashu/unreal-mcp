@@ -315,12 +315,14 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                 {
                     ResultJson = UMGCommands->HandleCommand(CommandType, Params);
                 }
-                else if (CommandType == TEXT("create_datatable") || 
-                         CommandType == TEXT("add_rows_to_datatable") || 
-                         CommandType == TEXT("get_datatable_rows") || 
+                else if (CommandType == TEXT("create_datatable") ||
+                         CommandType == TEXT("add_rows_to_datatable") ||
+                         CommandType == TEXT("get_datatable_rows") ||
                          CommandType == TEXT("get_datatable_row_names") ||
                          CommandType == TEXT("update_rows_in_datatable") ||
-                         CommandType == TEXT("delete_datatable_rows"))
+                         CommandType == TEXT("delete_datatable_rows") ||
+                         CommandType == TEXT("get_datatable_metadata") ||
+                         CommandType == TEXT("set_datatable_metadata"))
                 {
                     ResultJson = DataTableCommands->HandleCommand(CommandType, Params);
                 }
@@ -370,7 +372,8 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
         }
         
         FString ResultString;
-        TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&ResultString);
+        // Ensure JSON serialization supports Chinese characters
+        TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&ResultString);
         FJsonSerializer::Serialize(ResponseJson.ToSharedRef(), Writer);
         Promise.SetValue(ResultString);
     });

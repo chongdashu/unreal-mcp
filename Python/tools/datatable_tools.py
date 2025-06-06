@@ -12,7 +12,9 @@ from utils.datatable.datatable_utils import (
     get_datatable_row_names_impl,
     add_rows_to_datatable_impl,
     update_rows_in_datatable_impl,
-    delete_datatable_rows_impl
+    delete_datatable_rows_impl,
+    get_datatable_metadata_impl,
+    set_datatable_metadata_impl
 )
 
 def register_datatable_tools(mcp: 'FastMCP'):
@@ -207,4 +209,52 @@ def register_datatable_tools(mcp: 'FastMCP'):
         Returns:
             Dict containing success status and updated DataTable info
         """
-        return delete_datatable_rows_impl(datatable_name, row_names) 
+        return delete_datatable_rows_impl(datatable_name, row_names)
+
+    @mcp.tool()
+    def get_datatable_metadata(
+        datatable_name: str
+    ) -> Dict[str, Any]:
+        """Get DataTable metadata information.
+
+        Args:
+            datatable_name: Name of the DataTable
+
+        Returns:
+            Dictionary containing metadata information
+
+        Examples:
+            # Get all metadata for a DataTable
+            metadata = get_datatable_metadata("ItemTable")
+            print(f"Description: {metadata.get('metadata', {}).get('Description', 'None')}")
+        """
+        return get_datatable_metadata_impl(datatable_name)
+
+    @mcp.tool()
+    def set_datatable_metadata(
+        datatable_name: str,
+        metadata: Dict[str, str]
+    ) -> Dict[str, Any]:
+        """Set DataTable metadata information.
+
+        Args:
+            datatable_name: Name of the DataTable
+            metadata: Metadata dictionary to set, key-value pairs should all be strings
+
+        Returns:
+            Dictionary containing setting results
+
+        Examples:
+            # Set DataTable description and other metadata
+            result = set_datatable_metadata(
+                datatable_name="ItemTable",
+                metadata={
+                    "Description": "Game items data table",
+                    "Author": "Developer",
+                    "Version": "1.0",
+                    "LastModified": "2024-01-01"
+                }
+            )
+            print(f"Successfully set tags: {result.get('successful_tags', [])}")
+        """
+        return set_datatable_metadata_impl(datatable_name, metadata)

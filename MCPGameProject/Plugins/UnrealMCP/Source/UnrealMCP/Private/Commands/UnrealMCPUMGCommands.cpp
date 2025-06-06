@@ -3,6 +3,7 @@
 #include "Editor.h"
 #include "EditorAssetLibrary.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include <functional>
 #include "Blueprint/UserWidget.h"
 #include "Components/TextBlock.h"
 #include "WidgetBlueprint.h"
@@ -181,7 +182,7 @@ UWidgetBlueprint* FindWidgetBlueprint(const FString& BlueprintNameOrPath)
 bool GetJsonArray(const TSharedPtr<FJsonObject>& JsonObject, const FString& FieldName, TArray<TSharedPtr<FJsonValue>>& OutArray)
 {
 	const TArray<TSharedPtr<FJsonValue>>* ArrayPtr = nullptr;
-	if (JsonObject->TryGetArrayField(TCHAR_TO_ANSI(*FieldName), ArrayPtr) && ArrayPtr)
+	if (JsonObject->TryGetArrayField(*FieldName, ArrayPtr) && ArrayPtr)
 	{
 		OutArray = *ArrayPtr;
 		return true;
@@ -2060,27 +2061,27 @@ TSharedPtr<FJsonObject> FUnrealMCPUMGCommands::HandleGetWidgetComponentLayout(co
     };
 
     // Build a hierarchical representation of the widget tree
-    std::function<TSharedPtr<FJsonObject>(UWidget*)> ProcessWidgetHierarchy = [&ProcessWidgetHierarchy, &ProcessWidgetSlot](UWidget* Widget) -> TSharedPtr<FJsonObject> {
-        if (!Widget)
+    std::function<TSharedPtr<FJsonObject>(UWidget*)> ProcessWidgetHierarchy = [&ProcessWidgetHierarchy, &ProcessWidgetSlot](UWidget* WidgetParam) -> TSharedPtr<FJsonObject> {
+        if (!WidgetParam)
         {
             return nullptr;
         }
 
         TSharedPtr<FJsonObject> ComponentObj = MakeShared<FJsonObject>();
-        
+
         // Basic component info
-        ComponentObj->SetStringField(TEXT("name"), Widget->GetName());
-        ComponentObj->SetStringField(TEXT("type"), Widget->GetClass()->GetName());
-        
+        ComponentObj->SetStringField(TEXT("name"), WidgetParam->GetName());
+        ComponentObj->SetStringField(TEXT("type"), WidgetParam->GetClass()->GetName());
+
         // Get slot properties
-        ComponentObj->SetObjectField(TEXT("slot_properties"), ProcessWidgetSlot(Widget));
-        
+        ComponentObj->SetObjectField(TEXT("slot_properties"), ProcessWidgetSlot(WidgetParam));
+
         // If this is a panel widget, process its children recursively
-        UPanelWidget* PanelWidget = Cast<UPanelWidget>(Widget);
+        UPanelWidget* PanelWidget = Cast<UPanelWidget>(WidgetParam);
         if (PanelWidget && PanelWidget->GetChildrenCount() > 0)
         {
             TArray<TSharedPtr<FJsonValue>> ChildrenArray;
-            
+
             for (int32 i = 0; i < PanelWidget->GetChildrenCount(); i++)
             {
                 UWidget* ChildWidget = PanelWidget->GetChildAt(i);
@@ -2093,13 +2094,13 @@ TSharedPtr<FJsonObject> FUnrealMCPUMGCommands::HandleGetWidgetComponentLayout(co
                     }
                 }
             }
-            
+
             if (ChildrenArray.Num() > 0)
             {
                 ComponentObj->SetArrayField(TEXT("children"), ChildrenArray);
             }
         }
-        
+
         return ComponentObj;
     };
 

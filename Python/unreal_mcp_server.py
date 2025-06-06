@@ -12,12 +12,12 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 
-# Configure logging with more detailed format
+# Configure logging with more detailed format and UTF-8 encoding for Chinese characters
 logging.basicConfig(
     level=logging.DEBUG,  # Change to DEBUG level for more details
     format='%(asctime)s - %(name)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s',
     handlers=[
-        logging.FileHandler('unreal_mcp.log'),
+        logging.FileHandler('unreal_mcp.log', encoding='utf-8'),  # Ensure log file uses UTF-8 encoding
         # logging.StreamHandler(sys.stdout) # Remove this handler to unexpected non-whitespace characters in JSON
     ]
 )
@@ -46,25 +46,25 @@ class UnrealConnection:
                     pass
                 self.socket = None
             
-            logger.info(f"Connecting to Unreal at {UNREAL_HOST}:{UNREAL_PORT}...")
+            logger.info(f"Connecting to Unreal Engine {UNREAL_HOST}:{UNREAL_PORT}...")
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(5)  # 5 second timeout
-            
+            self.socket.settimeout(10)  # Increase timeout to 10 seconds for better stability
+
             # Set socket options for better stability
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            
-            # Set larger buffer sizes
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
-            
+
+            # Set larger buffer sizes for better performance with Chinese characters
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)  # 128KB
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)  # 128KB
+
             self.socket.connect((UNREAL_HOST, UNREAL_PORT))
             self.connected = True
-            logger.info("Connected to Unreal Engine")
+            logger.info("Successfully connected to Unreal Engine")
             return True
-            
+
         except Exception as e:
-            logger.error(f"Failed to connect to Unreal: {e}")
+            logger.error(f"Failed to connect to Unreal Engine: {e}")
             self.connected = False
             return False
     
@@ -77,6 +77,27 @@ class UnrealConnection:
                 pass
         self.socket = None
         self.connected = False
+
+    def _decode_unicode_in_response(self, obj):
+        """递归处理响应对象中的Unicode转义序列，将其转换为可读的中文字符"""
+        if isinstance(obj, dict):
+            return {key: self._decode_unicode_in_response(value) for key, value in obj.items()}
+        elif isinstance(obj, list):
+            return [self._decode_unicode_in_response(item) for item in obj]
+        elif isinstance(obj, str):
+            # 检查是否包含Unicode转义序列
+            if '\\u' in obj:
+                try:
+                    # 尝试解码Unicode转义序列
+                    decoded = obj.encode('utf-8').decode('unicode_escape')
+                    # 再次编码为UTF-8然后解码，确保中文字符正确显示
+                    return decoded.encode('latin1').decode('utf-8')
+                except (UnicodeDecodeError, UnicodeEncodeError):
+                    # 如果解码失败，返回原字符串
+                    return obj
+            return obj
+        else:
+            return obj
 
     def receive_full_response(self, sock, buffer_size=4096) -> bytes:
         """Receive a complete response from Unreal, handling chunked data."""
@@ -93,8 +114,14 @@ class UnrealConnection:
                 
                 # Process the data received so far
                 data = b''.join(chunks)
-                decoded_data = data.decode('utf-8')
-                
+                # Improved Chinese character decoding handling
+                try:
+                    decoded_data = data.decode('utf-8')
+                except UnicodeDecodeError:
+                    # Possibly incomplete UTF-8 sequence, continue receiving more data
+                    logger.debug(f"Incomplete UTF-8 sequence, waiting for more data...")
+                    continue
+
                 # Try to parse as JSON to check if complete
                 try:
                     json.loads(decoded_data)
@@ -108,12 +135,14 @@ class UnrealConnection:
                     logger.warning(f"Error processing response chunk: {str(e)}")
                     continue
         except socket.timeout:
-            logger.warning("Socket timeout during receive")
+            logger.warning("Socket timeout during data reception")
             if chunks:
                 # If we have some data already, try to use it
                 data = b''.join(chunks)
                 try:
-                    json.loads(data.decode('utf-8'))
+                    # Try to decode and parse JSON
+                    decoded_data = data.decode('utf-8', errors='replace')
+                    json.loads(decoded_data)
                     logger.info(f"Using partial response after timeout ({len(data)} bytes)")
                     return data
                 except:
@@ -147,17 +176,36 @@ class UnrealConnection:
             }
             
             # Send without newline, exactly like Unity
-            command_json = json.dumps(command_obj)
+            # Ensure Chinese characters are correctly encoded - use ensure_ascii=False to preserve Chinese characters
+            command_json = json.dumps(command_obj, ensure_ascii=False, separators=(',', ':'))
             logger.info(f"Sending command: {command_json}")
             self.socket.sendall(command_json.encode('utf-8'))
-            
+
             # Read response using improved handler
             response_data = self.receive_full_response(self.socket)
-            response = json.loads(response_data.decode('utf-8'))
-            
-            # Log complete response for debugging
-            logger.info(f"Complete response from Unreal: {response}")
-            
+            # Improved Chinese character decoding handling
+            try:
+                response_text = response_data.decode('utf-8')
+            except UnicodeDecodeError as e:
+                logger.error(f"Unicode decoding error: {e}")
+                # Try using error handling strategy
+                response_text = response_data.decode('utf-8', errors='replace')
+
+            # Parse JSON response, ensuring Chinese characters are handled correctly
+            try:
+                response = json.loads(response_text)
+                # Recursively process Unicode escape sequences in response, converting them to readable Chinese
+                response = self._decode_unicode_in_response(response)
+            except json.JSONDecodeError as e:
+                logger.error(f"JSON parsing error: {e}")
+                return {
+                    "status": "error",
+                    "error": f"Unable to parse server response: {str(e)}"
+                }
+
+            # Log complete response for debugging - use Chinese-friendly logging
+            logger.info(f"Received complete Unreal response: {json.dumps(response, ensure_ascii=False, indent=2)}")
+
             # Check for both error formats: {"status": "error", ...} and {"success": false, ...}
             if response.get("status") == "error":
                 error_message = response.get("error") or response.get("message", "Unknown Unreal error")
@@ -197,7 +245,7 @@ class UnrealConnection:
             self.socket = None
             return {
                 "status": "error",
-                "error": str(e)
+                "error": f"Command execution failed: {str(e)}"
             }
 
 # Global connection state

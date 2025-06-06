@@ -144,4 +144,43 @@ def delete_datatable_rows_impl(
         "datatable_name": datatable_name,
         "row_names": row_names
     }
-    return send_unreal_command("delete_datatable_rows", params) 
+    return send_unreal_command("delete_datatable_rows", params)
+
+def get_datatable_metadata_impl(
+    datatable_name: str
+) -> Dict[str, Any]:
+    """Get DataTable metadata information.
+
+    Args:
+        datatable_name: Name of the DataTable
+
+    Returns:
+        Dictionary containing metadata information
+    """
+    params = {
+        "datatable_name": datatable_name
+    }
+
+    logger.info(f"Getting metadata for DataTable '{datatable_name}'")
+    return send_unreal_command("get_datatable_metadata", params)
+
+def set_datatable_metadata_impl(
+    datatable_name: str,
+    metadata: Dict[str, str]
+) -> Dict[str, Any]:
+    """Set DataTable metadata information.
+
+    Args:
+        datatable_name: Name of the DataTable
+        metadata: Metadata dictionary to set, key-value pairs should all be strings
+
+    Returns:
+        Dictionary containing setting results
+    """
+    params = {
+        "datatable_name": datatable_name,
+        "metadata": metadata
+    }
+
+    logger.info(f"Setting metadata for DataTable '{datatable_name}': {metadata}")
+    return send_unreal_command("set_datatable_metadata", params)

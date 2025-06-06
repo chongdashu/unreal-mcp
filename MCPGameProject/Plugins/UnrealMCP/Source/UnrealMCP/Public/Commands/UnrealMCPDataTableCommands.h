@@ -30,6 +30,12 @@ private:
     // New: Handler to update rows in a DataTable
     TSharedPtr<FJsonObject> HandleUpdateRowsInDataTable(const TSharedPtr<FJsonObject>& Params);
 
+    // New: Handler to get DataTable metadata (UE5.6 compatible)
+    TSharedPtr<FJsonObject> HandleGetDataTableMetadata(const TSharedPtr<FJsonObject>& Params);
+
+    // New: Handler to set DataTable metadata (UE5.6 compatible)
+    TSharedPtr<FJsonObject> HandleSetDataTableMetadata(const TSharedPtr<FJsonObject>& Params);
+
     // Helper functions
     UDataTable* FindDataTable(const FString& DataTableName);
     bool ValidateRowData(const UDataTable* DataTable, const TSharedPtr<FJsonObject>& RowData, FString& OutErrorMessage);
