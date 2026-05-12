@@ -203,7 +203,24 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnActor(const TShared
     }
     else
     {
-        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown actor type: %s"), *ActorType));
+        // Dynamic class lookup — supports custom C++ AActor subclasses (and Blueprint-generated classes).
+        // Try the name as given, then with the UE 'A' prefix convention (e.g. "VoxelChunkActor" -> AVoxelChunkActor).
+        UClass* ActorClass = FindFirstObject<UClass>(*ActorType);
+        if (!ActorClass && !ActorType.StartsWith(TEXT("A")))
+        {
+            ActorClass = FindFirstObject<UClass>(*(FString(TEXT("A")) + ActorType));
+        }
+        if (!ActorClass)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(
+                FString::Printf(TEXT("Unknown actor type: %s (also tried A%s)"), *ActorType, *ActorType));
+        }
+        if (!ActorClass->IsChildOf(AActor::StaticClass()))
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(
+                FString::Printf(TEXT("Class '%s' resolved but is not an AActor subclass"), *ActorClass->GetName()));
+        }
+        NewActor = World->SpawnActor<AActor>(ActorClass, Location, Rotation, SpawnParams);
     }
 
     if (NewActor)
