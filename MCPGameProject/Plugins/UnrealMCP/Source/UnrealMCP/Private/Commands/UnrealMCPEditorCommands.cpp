@@ -183,7 +183,20 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnActor(const TShared
 
     if (ActorType == TEXT("StaticMeshActor"))
     {
-        NewActor = World->SpawnActor<AStaticMeshActor>(AStaticMeshActor::StaticClass(), Location, Rotation, SpawnParams);
+        AStaticMeshActor* SMActor = World->SpawnActor<AStaticMeshActor>(AStaticMeshActor::StaticClass(), Location, Rotation, SpawnParams);
+        if (SMActor)
+        {
+            FString MeshPath;
+            if (Params->TryGetStringField(TEXT("static_mesh"), MeshPath))
+            {
+                UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, *MeshPath);
+                if (Mesh)
+                {
+                    SMActor->GetStaticMeshComponent()->SetStaticMesh(Mesh);
+                }
+            }
+        }
+        NewActor = SMActor;
     }
     else if (ActorType == TEXT("PointLight"))
     {
