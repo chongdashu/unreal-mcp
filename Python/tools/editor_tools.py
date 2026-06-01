@@ -81,28 +81,30 @@ def register_editor_tools(mcp: FastMCP):
         name: str,
         type: str,
         location: List[float] = [0.0, 0.0, 0.0],
-        rotation: List[float] = [0.0, 0.0, 0.0]
+        rotation: List[float] = [0.0, 0.0, 0.0],
+        static_mesh: str = ""
     ) -> Dict[str, Any]:
         """Create a new actor in the current level.
-        
+
         Args:
             ctx: The MCP context
             name: The name to give the new actor (must be unique)
             type: The type of actor to create (e.g. StaticMeshActor, PointLight)
             location: The [x, y, z] world location to spawn at
             rotation: The [pitch, yaw, roll] rotation in degrees
-            
+            static_mesh: Optional static mesh asset path (e.g. /Engine/BasicShapes/Cube.Cube)
+
         Returns:
             Dict containing the created actor's properties
         """
         from unreal_mcp_server import get_unreal_connection
-        
+
         try:
             unreal = get_unreal_connection()
             if not unreal:
                 logger.error("Failed to connect to Unreal Engine")
                 return {"success": False, "message": "Failed to connect to Unreal Engine"}
-            
+
             # Ensure all parameters are properly formatted
             params = {
                 "name": name,
@@ -110,6 +112,8 @@ def register_editor_tools(mcp: FastMCP):
                 "location": location,
                 "rotation": rotation
             }
+            if static_mesh:
+                params["static_mesh"] = static_mesh
             
             # Validate location and rotation formats
             for param_name in ["location", "rotation"]:
