@@ -40,6 +40,34 @@ public:
     static UBlueprint* FindBlueprint(const FString& BlueprintName);
     static UBlueprint* FindBlueprintByName(const FString& BlueprintName);
     static UEdGraph* FindOrCreateEventGraph(UBlueprint* Blueprint);
+
+    // Genel sinif cozumleme — resolves native classes and blueprint generated classes alike
+    // Accepts: bare names (Actor, PointLight), prefixed names (AActor, UStaticMeshComponent),
+    // script paths (/Script/Engine.Actor) and content paths (/Game/BP_Foo or /Game/BP_Foo.BP_Foo_C)
+    static UClass* FindClassByName(const FString& ClassName);
+
+    // Resolve a graph inside any blueprint type: "" or "EventGraph" -> event graph,
+    // otherwise searched in ubergraphs, functions, macros and delegate signatures
+    static UEdGraph* FindGraphByName(UBlueprint* Blueprint, const FString& GraphName);
+
+    // Find a node in any of the blueprint's graphs by its GUID string. Optionally
+    // restrict to a named graph. OutGraph receives the graph that owns the node.
+    static UEdGraphNode* FindNodeByGuid(UBlueprint* Blueprint, const FString& NodeGuid, const FString& GraphName, UEdGraph** OutGraph = nullptr);
+
+    // Parse a user-facing type string ("Boolean", "Vector", "Array<Float>", "MyStruct",
+    // "Object:/Script/Engine.Actor", "Class:Actor", any class/struct name) into a pin type
+    static bool ParsePinType(const FString& TypeString, FEdGraphPinType& OutPinType, FString& OutError);
+
+    // Ters yonde — human readable description of a pin type
+    static FString PinTypeToString(const FEdGraphPinType& PinType);
+
+    // Serialize graph structure for MCP clients
+    static TSharedPtr<FJsonObject> PinToJson(UEdGraphPin* Pin);
+    static TSharedPtr<FJsonObject> NodeToJson(UEdGraphNode* Node, bool bIncludePins = true);
+    static TSharedPtr<FJsonObject> GraphToJson(UEdGraph* Graph, bool bIncludeNodes = true);
+
+    // Set a pin's default from a JSON value (handles literals, vectors/rotators, object/class refs)
+    static bool SetPinDefault(UEdGraphPin* Pin, const TSharedPtr<FJsonValue>& Value, FString& OutError);
     
     // Blueprint node utilities
     static UK2Node_Event* CreateEventNode(UEdGraph* Graph, const FString& EventName, const FVector2D& Position);

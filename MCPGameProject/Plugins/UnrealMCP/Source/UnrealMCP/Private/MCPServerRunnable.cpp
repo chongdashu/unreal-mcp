@@ -57,6 +57,7 @@ uint32 FMCPServerRunnable::Run()
                 ClientSocket->SetReceiveBufferSize(SocketBufferSize, SocketBufferSize);
                 
                 uint8 Buffer[8192];
+                TArray<uint8> Accumulated; // komut tek pakette gelmeyebilir — accumulate until JSON parses
                 while (bRunning)
                 {
                     int32 BytesRead = 0;
@@ -68,35 +69,51 @@ uint32 FMCPServerRunnable::Run()
                             break;
                         }
 
-                        // Convert received data to string
-                        Buffer[BytesRead] = '\0';
-                        FString ReceivedText = UTF8_TO_TCHAR(Buffer);
-                        UE_LOG(LogTemp, Display, TEXT("MCPServerRunnable: Received: %s"), *ReceivedText);
+                        Accumulated.Append(Buffer, BytesRead);
 
-                        // Parse JSON
+                        // Convert the full accumulated buffer (UTF-8, not null terminated)
+                        FUTF8ToTCHAR Converter((const ANSICHAR*)Accumulated.GetData(), Accumulated.Num());
+                        FString ReceivedText(Converter.Length(), Converter.Get());
+
+                        // Parse JSON — incomplete data just waits for the next chunk
                         TSharedPtr<FJsonObject> JsonObject;
                         TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(ReceivedText);
-                        
-                        if (FJsonSerializer::Deserialize(Reader, JsonObject))
+
+                        if (FJsonSerializer::Deserialize(Reader, JsonObject) && JsonObject.IsValid())
                         {
+                            Accumulated.Reset();
+
                             // Get command type
                             FString CommandType;
                             if (JsonObject->TryGetStringField(TEXT("type"), CommandType))
                             {
                                 // Execute command
                                 FString Response = Bridge->ExecuteCommand(CommandType, JsonObject->GetObjectField(TEXT("params")));
-                                
-                                // Log response for debugging
-                                UE_LOG(LogTemp, Display, TEXT("MCPServerRunnable: Sending response: %s"), *Response);
-                                
-                                // Send response
-                                int32 BytesSent = 0;
-                                if (!ClientSocket->Send((uint8*)TCHAR_TO_UTF8(*Response), Response.Len(), BytesSent))
+
+                                // Send the response fully — UTF-8 byte length, looped until drained
+                                FTCHARToUTF8 ResponseUtf8(*Response);
+                                const uint8* SendData = (const uint8*)ResponseUtf8.Get();
+                                int32 TotalToSend = ResponseUtf8.Length();
+                                int32 TotalSent = 0;
+                                bool bSendOk = true;
+                                while (TotalSent < TotalToSend)
                                 {
-                                    UE_LOG(LogTemp, Warning, TEXT("MCPServerRunnable: Failed to send response"));
+                                    int32 BytesSent = 0;
+                                    if (!ClientSocket->Send(SendData + TotalSent, TotalToSend - TotalSent, BytesSent))
+                                    {
+                                        bSendOk = false;
+                                        break;
+                                    }
+                                    TotalSent += BytesSent;
                                 }
-                                else {
-                                    UE_LOG(LogTemp, Display, TEXT("MCPServerRunnable: Response sent successfully, bytes: %d"), BytesSent);
+
+                                if (!bSendOk)
+                                {
+                                    UE_LOG(LogTemp, Warning, TEXT("MCPServerRunnable: Failed to send response (%d/%d bytes)"), TotalSent, TotalToSend);
+                                }
+                                else
+                                {
+                                    UE_LOG(LogTemp, Verbose, TEXT("MCPServerRunnable: Response sent, bytes: %d"), TotalSent);
                                 }
                             }
                             else
@@ -104,9 +121,11 @@ uint32 FMCPServerRunnable::Run()
                                 UE_LOG(LogTemp, Warning, TEXT("MCPServerRunnable: Missing 'type' field in command"));
                             }
                         }
-                        else
+                        else if (Accumulated.Num() > 8 * 1024 * 1024)
                         {
-                            UE_LOG(LogTemp, Warning, TEXT("MCPServerRunnable: Failed to parse JSON from: %s"), *ReceivedText);
+                            // Cop veriyle sisen tamponu birakma — reset if it can never parse
+                            UE_LOG(LogTemp, Warning, TEXT("MCPServerRunnable: Discarding oversized unparseable buffer (%d bytes)"), Accumulated.Num());
+                            Accumulated.Reset();
                         }
                     }
                     else
