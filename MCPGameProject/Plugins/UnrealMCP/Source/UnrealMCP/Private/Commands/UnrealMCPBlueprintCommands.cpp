@@ -20,6 +20,17 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "Kismet2/CompilerResultsLog.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
+#include "EdGraph/EdGraph.h"
+#include "UObject/Interface.h"
+#include "WidgetBlueprint.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/Widget.h"
+#include "Components/PanelWidget.h"
+#include "Misc/PackageName.h"
 
 FUnrealMCPBlueprintCommands::FUnrealMCPBlueprintCommands()
 {
@@ -63,7 +74,23 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCommand(const FString
     {
         return HandleSetPawnProperties(Params);
     }
-    
+    else if (CommandType == TEXT("search_blueprints"))
+    {
+        return HandleSearchBlueprints(Params);
+    }
+    else if (CommandType == TEXT("get_blueprint_info"))
+    {
+        return HandleGetBlueprintInfo(Params);
+    }
+    else if (CommandType == TEXT("create_blueprint_function"))
+    {
+        return HandleCreateBlueprintFunction(Params);
+    }
+    else if (CommandType == TEXT("add_interface_to_blueprint"))
+    {
+        return HandleAddInterfaceToBlueprint(Params);
+    }
+
     return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown blueprint command: %s"), *CommandType));
 }
 
@@ -76,86 +103,89 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCreateBlueprint(const
         return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'name' parameter"));
     }
 
-    // Check if blueprint already exists
-    FString PackagePath = TEXT("/Game/Blueprints/");
+    // Hedef klasor — "name" may itself be a full path like /Game/Foo/BP_Bar
+    FString FolderPath = TEXT("/Game/Blueprints");
     FString AssetName = BlueprintName;
-    if (UEditorAssetLibrary::DoesAssetExist(PackagePath + AssetName))
+    if (BlueprintName.StartsWith(TEXT("/")))
     {
-        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint already exists: %s"), *BlueprintName));
+        FolderPath = FPackageName::GetLongPackagePath(BlueprintName);
+        AssetName = FPackageName::GetShortName(BlueprintName);
+    }
+    FString FolderParam;
+    if (Params->TryGetStringField(TEXT("path"), FolderParam) && !FolderParam.IsEmpty())
+    {
+        FolderPath = FolderParam;
+        FolderPath.RemoveFromEnd(TEXT("/"));
+    }
+    const FString PackageName = FolderPath + TEXT("/") + AssetName;
+
+    if (UEditorAssetLibrary::DoesAssetExist(PackageName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint already exists: %s"), *PackageName));
     }
 
-    // Create the blueprint factory
-    UBlueprintFactory* Factory = NewObject<UBlueprintFactory>();
-    
-    // Handle parent class
-    FString ParentClass;
-    Params->TryGetStringField(TEXT("parent_class"), ParentClass);
-    
-    // Default to Actor if no parent class specified
-    UClass* SelectedParentClass = AActor::StaticClass();
-    
-    // Try to find the specified parent class
-    if (!ParentClass.IsEmpty())
+    // Blueprint turu — Normal, Interface, FunctionLibrary, MacroLibrary
+    FString TypeString;
+    Params->TryGetStringField(TEXT("blueprint_type"), TypeString);
+    EBlueprintType BlueprintType = BPTYPE_Normal;
+    UClass* DefaultParent = AActor::StaticClass();
+    if (TypeString.Equals(TEXT("Interface"), ESearchCase::IgnoreCase))
     {
-        FString ClassName = ParentClass;
-        if (!ClassName.StartsWith(TEXT("A")))
-        {
-            ClassName = TEXT("A") + ClassName;
-        }
-        
-        // First try direct StaticClass lookup for common classes
-        UClass* FoundClass = nullptr;
-        if (ClassName == TEXT("APawn"))
-        {
-            FoundClass = APawn::StaticClass();
-        }
-        else if (ClassName == TEXT("AActor"))
-        {
-            FoundClass = AActor::StaticClass();
-        }
-        else
-        {
-            // Try loading the class using LoadClass which is more reliable than FindObject
-            const FString ClassPath = FString::Printf(TEXT("/Script/Engine.%s"), *ClassName);
-            FoundClass = LoadClass<AActor>(nullptr, *ClassPath);
-            
-            if (!FoundClass)
-            {
-                // Try alternate paths if not found
-                const FString GameClassPath = FString::Printf(TEXT("/Script/Game.%s"), *ClassName);
-                FoundClass = LoadClass<AActor>(nullptr, *GameClassPath);
-            }
-        }
-
-        if (FoundClass)
-        {
-            SelectedParentClass = FoundClass;
-            UE_LOG(LogTemp, Log, TEXT("Successfully set parent class to '%s'"), *ClassName);
-        }
-        else
-        {
-            UE_LOG(LogTemp, Warning, TEXT("Could not find specified parent class '%s' at paths: /Script/Engine.%s or /Script/Game.%s, defaulting to AActor"), 
-                *ClassName, *ClassName, *ClassName);
-        }
+        BlueprintType = BPTYPE_Interface;
+        DefaultParent = UInterface::StaticClass();
     }
-    
-    Factory->ParentClass = SelectedParentClass;
+    else if (TypeString.Equals(TEXT("FunctionLibrary"), ESearchCase::IgnoreCase))
+    {
+        BlueprintType = BPTYPE_FunctionLibrary;
+        DefaultParent = UBlueprintFunctionLibrary::StaticClass();
+    }
+    else if (TypeString.Equals(TEXT("MacroLibrary"), ESearchCase::IgnoreCase))
+    {
+        BlueprintType = BPTYPE_MacroLibrary;
+        DefaultParent = AActor::StaticClass();
+    }
 
-    // Create the blueprint
-    UPackage* Package = CreatePackage(*(PackagePath + AssetName));
-    UBlueprint* NewBlueprint = Cast<UBlueprint>(Factory->FactoryCreateNew(UBlueprint::StaticClass(), Package, *AssetName, RF_Standalone | RF_Public, nullptr, GWarn));
+    // Parent class — any native or blueprint class
+    FString ParentClassName;
+    Params->TryGetStringField(TEXT("parent_class"), ParentClassName);
+    UClass* SelectedParentClass = DefaultParent;
+    if (!ParentClassName.IsEmpty() && BlueprintType == BPTYPE_Normal)
+    {
+        UClass* FoundClass = FUnrealMCPCommonUtils::FindClassByName(ParentClassName);
+        if (!FoundClass)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+                TEXT("Parent class not found: %s (try a full path like /Script/Engine.Character or /Game/Blueprints/BP_Base)"), *ParentClassName));
+        }
+        SelectedParentClass = FoundClass;
+    }
+
+    if (BlueprintType == BPTYPE_Normal && !FKismetEditorUtilities::CanCreateBlueprintOfClass(SelectedParentClass))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Class '%s' cannot be used as a blueprint parent"), *SelectedParentClass->GetName()));
+    }
+
+    UPackage* Package = CreatePackage(*PackageName);
+    if (!Package)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Failed to create package: %s"), *PackageName));
+    }
+
+    UBlueprint* NewBlueprint = FKismetEditorUtilities::CreateBlueprint(
+        SelectedParentClass, Package, FName(*AssetName), BlueprintType,
+        UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
 
     if (NewBlueprint)
     {
-        // Notify the asset registry
         FAssetRegistryModule::AssetCreated(NewBlueprint);
-
-        // Mark the package dirty
         Package->MarkPackageDirty();
 
         TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
         ResultObj->SetStringField(TEXT("name"), AssetName);
-        ResultObj->SetStringField(TEXT("path"), PackagePath + AssetName);
+        ResultObj->SetStringField(TEXT("path"), PackageName);
+        ResultObj->SetStringField(TEXT("parent_class"), SelectedParentClass->GetPathName());
+        ResultObj->SetStringField(TEXT("blueprint_type"), TypeString.IsEmpty() ? TEXT("Normal") : TypeString);
         return ResultObj;
     }
 
@@ -190,33 +220,20 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleAddComponentToBluepri
         return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
     }
 
-    // Create the component - dynamically find the component class by name
-    UClass* ComponentClass = nullptr;
+    // Widget/anim gibi bazi blueprint turlerinde SCS bulunmaz
+    if (!Blueprint->SimpleConstructionScript)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Blueprint '%s' does not support components (no construction script)"), *BlueprintName));
+    }
 
-    // Try to find the class with exact name first
-    ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentType);
-    
-    // If not found, try with "Component" suffix
+    // Create the component - dynamically find the component class by name
+    UClass* ComponentClass = FUnrealMCPCommonUtils::FindClassByName(ComponentType);
     if (!ComponentClass && !ComponentType.EndsWith(TEXT("Component")))
     {
-        FString ComponentTypeWithSuffix = ComponentType + TEXT("Component");
-        ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentTypeWithSuffix);
+        ComponentClass = FUnrealMCPCommonUtils::FindClassByName(ComponentType + TEXT("Component"));
     }
-    
-    // If still not found, try with "U" prefix
-    if (!ComponentClass && !ComponentType.StartsWith(TEXT("U")))
-    {
-        FString ComponentTypeWithPrefix = TEXT("U") + ComponentType;
-        ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentTypeWithPrefix);
-        
-        // Try with both prefix and suffix
-        if (!ComponentClass && !ComponentType.EndsWith(TEXT("Component")))
-        {
-            FString ComponentTypeWithBoth = TEXT("U") + ComponentType + TEXT("Component");
-            ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentTypeWithBoth);
-        }
-    }
-    
+
     // Verify that the class is a valid component type
     if (!ComponentClass || !ComponentClass->IsChildOf(UActorComponent::StaticClass()))
     {
@@ -772,6 +789,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetPhysicsProperties(
     }
 
     // Find the component
+    if (!Blueprint->SimpleConstructionScript)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Blueprint has no construction script (components unsupported for this blueprint type)"));
+    }
     USCS_Node* ComponentNode = nullptr;
     for (USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
     {
@@ -841,12 +862,27 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCompileBlueprint(cons
         return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
     }
 
-    // Compile the blueprint
-    FKismetEditorUtilities::CompileBlueprint(Blueprint);
+    // Compile and capture diagnostics so clients can see what broke
+    FCompilerResultsLog Results;
+    FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &Results);
+
+    TArray<TSharedPtr<FJsonValue>> Messages;
+    for (const TSharedRef<FTokenizedMessage>& Message : Results.Messages)
+    {
+        TSharedPtr<FJsonObject> MsgObj = MakeShared<FJsonObject>();
+        MsgObj->SetStringField(TEXT("severity"),
+            Message->GetSeverity() == EMessageSeverity::Error ? TEXT("error") :
+            Message->GetSeverity() == EMessageSeverity::Warning ? TEXT("warning") : TEXT("info"));
+        MsgObj->SetStringField(TEXT("message"), Message->ToText().ToString());
+        Messages.Add(MakeShared<FJsonValueObject>(MsgObj));
+    }
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("name"), BlueprintName);
-    ResultObj->SetBoolField(TEXT("compiled"), true);
+    ResultObj->SetBoolField(TEXT("compiled"), Results.NumErrors == 0);
+    ResultObj->SetNumberField(TEXT("num_errors"), Results.NumErrors);
+    ResultObj->SetNumberField(TEXT("num_warnings"), Results.NumWarnings);
+    ResultObj->SetArrayField(TEXT("messages"), Messages);
     return ResultObj;
 }
 
@@ -983,6 +1019,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetStaticMeshProperti
     }
 
     // Find the component
+    if (!Blueprint->SimpleConstructionScript)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Blueprint has no construction script (components unsupported for this blueprint type)"));
+    }
     USCS_Node* ComponentNode = nullptr;
     for (USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
     {
@@ -1157,4 +1197,362 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetPawnProperties(con
     ResponseObj->SetBoolField(TEXT("success"), bAnyPropertiesSet);
     ResponseObj->SetObjectField(TEXT("results"), ResultsObj);
     return ResponseObj;
-} 
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSearchBlueprints(const TSharedPtr<FJsonObject>& Params)
+{
+    // Hepsi istege bagli — no params means "list every blueprint under /Game"
+    FString NameFilter;
+    Params->TryGetStringField(TEXT("name"), NameFilter);
+
+    FString PathFilter = TEXT("/Game");
+    Params->TryGetStringField(TEXT("path"), PathFilter);
+
+    int32 Limit = 100;
+    if (Params->HasField(TEXT("limit")))
+    {
+        Limit = (int32)Params->GetNumberField(TEXT("limit"));
+    }
+
+    FAssetRegistryModule& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+    FARFilter Filter;
+    Filter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
+    Filter.bRecursiveClasses = true; // widget, anim, editor utility... her tur blueprint
+    Filter.PackagePaths.Add(FName(*PathFilter));
+    Filter.bRecursivePaths = true;
+
+    TArray<FAssetData> Assets;
+    AssetRegistry.Get().GetAssets(Filter, Assets);
+
+    TArray<TSharedPtr<FJsonValue>> Results;
+    for (const FAssetData& Asset : Assets)
+    {
+        if (!NameFilter.IsEmpty() && !Asset.AssetName.ToString().Contains(NameFilter))
+        {
+            continue;
+        }
+
+        TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+        Entry->SetStringField(TEXT("name"), Asset.AssetName.ToString());
+        Entry->SetStringField(TEXT("path"), Asset.GetObjectPathString());
+        Entry->SetStringField(TEXT("asset_class"), Asset.AssetClassPath.GetAssetName().ToString());
+
+        FString NativeParent;
+        if (Asset.GetTagValue(FBlueprintTags::NativeParentClassPath, NativeParent))
+        {
+            Entry->SetStringField(TEXT("native_parent_class"), NativeParent);
+        }
+        FString Parent;
+        if (Asset.GetTagValue(FBlueprintTags::ParentClassPath, Parent))
+        {
+            Entry->SetStringField(TEXT("parent_class"), Parent);
+        }
+
+        Results.Add(MakeShared<FJsonValueObject>(Entry));
+        if (Results.Num() >= Limit)
+        {
+            break;
+        }
+    }
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetNumberField(TEXT("count"), Results.Num());
+    ResultObj->SetArrayField(TEXT("blueprints"), Results);
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleGetBlueprintInfo(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    TSharedPtr<FJsonObject> Info = MakeShared<FJsonObject>();
+    Info->SetStringField(TEXT("name"), Blueprint->GetName());
+    Info->SetStringField(TEXT("path"), Blueprint->GetPathName());
+    Info->SetStringField(TEXT("blueprint_class"), Blueprint->GetClass()->GetName());
+
+    const TCHAR* TypeNames[] = { TEXT("Normal"), TEXT("Const"), TEXT("MacroLibrary"), TEXT("Interface"), TEXT("LevelScript"), TEXT("FunctionLibrary") };
+    int32 TypeIndex = (int32)Blueprint->BlueprintType;
+    Info->SetStringField(TEXT("blueprint_type"), TypeIndex >= 0 && TypeIndex < UE_ARRAY_COUNT(TypeNames) ? TypeNames[TypeIndex] : TEXT("Unknown"));
+
+    if (Blueprint->ParentClass)
+    {
+        Info->SetStringField(TEXT("parent_class"), Blueprint->ParentClass->GetName());
+        Info->SetStringField(TEXT("parent_class_path"), Blueprint->ParentClass->GetPathName());
+    }
+    if (Blueprint->GeneratedClass)
+    {
+        Info->SetStringField(TEXT("generated_class"), Blueprint->GeneratedClass->GetPathName());
+    }
+
+    const TCHAR* StatusNames[] = { TEXT("Unknown"), TEXT("Dirty"), TEXT("Error"), TEXT("UpToDate"), TEXT("BeingCreated"), TEXT("UpToDateWithWarnings") };
+    int32 StatusIndex = (int32)Blueprint->Status;
+    Info->SetStringField(TEXT("compile_status"), StatusIndex >= 0 && StatusIndex < UE_ARRAY_COUNT(StatusNames) ? StatusNames[StatusIndex] : TEXT("Unknown"));
+
+    // Graflar — event/function/macro/delegate hepsi
+    TArray<TSharedPtr<FJsonValue>> GraphArray;
+    auto AddGraphs = [&GraphArray](const TArray<TObjectPtr<UEdGraph>>& Graphs, const TCHAR* GraphType)
+    {
+        for (const TObjectPtr<UEdGraph>& Graph : Graphs)
+        {
+            if (Graph)
+            {
+                TSharedPtr<FJsonObject> GraphObj = MakeShared<FJsonObject>();
+                GraphObj->SetStringField(TEXT("name"), Graph->GetName());
+                GraphObj->SetStringField(TEXT("type"), GraphType);
+                GraphObj->SetNumberField(TEXT("node_count"), Graph->Nodes.Num());
+                GraphArray.Add(MakeShared<FJsonValueObject>(GraphObj));
+            }
+        }
+    };
+    AddGraphs(Blueprint->UbergraphPages, TEXT("event"));
+    AddGraphs(Blueprint->FunctionGraphs, TEXT("function"));
+    AddGraphs(Blueprint->MacroGraphs, TEXT("macro"));
+    AddGraphs(Blueprint->DelegateSignatureGraphs, TEXT("delegate"));
+    Info->SetArrayField(TEXT("graphs"), GraphArray);
+
+    // Degiskenler
+    TArray<TSharedPtr<FJsonValue>> VarArray;
+    for (const FBPVariableDescription& Var : Blueprint->NewVariables)
+    {
+        TSharedPtr<FJsonObject> VarObj = MakeShared<FJsonObject>();
+        VarObj->SetStringField(TEXT("name"), Var.VarName.ToString());
+        VarObj->SetStringField(TEXT("type"), FUnrealMCPCommonUtils::PinTypeToString(Var.VarType));
+        VarObj->SetStringField(TEXT("category"), Var.Category.ToString());
+        VarObj->SetBoolField(TEXT("instance_editable"), (Var.PropertyFlags & CPF_Edit) != 0 && (Var.PropertyFlags & CPF_DisableEditOnInstance) == 0);
+        if (!Var.DefaultValue.IsEmpty())
+        {
+            VarObj->SetStringField(TEXT("default_value"), Var.DefaultValue);
+        }
+        VarArray.Add(MakeShared<FJsonValueObject>(VarObj));
+    }
+    Info->SetArrayField(TEXT("variables"), VarArray);
+
+    // Uygulanan arayuzler
+    TArray<TSharedPtr<FJsonValue>> InterfaceArray;
+    for (const FBPInterfaceDescription& Interface : Blueprint->ImplementedInterfaces)
+    {
+        if (Interface.Interface)
+        {
+            InterfaceArray.Add(MakeShared<FJsonValueString>(Interface.Interface->GetName()));
+        }
+    }
+    Info->SetArrayField(TEXT("interfaces"), InterfaceArray);
+
+    // Bilesen hiyerarsisi — SCS olan turlerde
+    TArray<TSharedPtr<FJsonValue>> ComponentArray;
+    if (Blueprint->SimpleConstructionScript)
+    {
+        for (USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
+        {
+            if (!Node)
+            {
+                continue;
+            }
+            TSharedPtr<FJsonObject> CompObj = MakeShared<FJsonObject>();
+            CompObj->SetStringField(TEXT("name"), Node->GetVariableName().ToString());
+            CompObj->SetStringField(TEXT("class"), Node->ComponentClass ? Node->ComponentClass->GetName() : TEXT("Unknown"));
+            TArray<TSharedPtr<FJsonValue>> Children;
+            for (USCS_Node* Child : Node->GetChildNodes())
+            {
+                if (Child)
+                {
+                    Children.Add(MakeShared<FJsonValueString>(Child->GetVariableName().ToString()));
+                }
+            }
+            CompObj->SetArrayField(TEXT("children"), Children);
+            ComponentArray.Add(MakeShared<FJsonValueObject>(CompObj));
+        }
+    }
+    Info->SetArrayField(TEXT("components"), ComponentArray);
+
+    // Widget agaci — widget blueprintleri icin
+    if (UWidgetBlueprint* WidgetBP = Cast<UWidgetBlueprint>(Blueprint))
+    {
+        TArray<TSharedPtr<FJsonValue>> WidgetArray;
+        if (WidgetBP->WidgetTree)
+        {
+            WidgetBP->WidgetTree->ForEachWidget([&WidgetArray](UWidget* Widget)
+            {
+                if (Widget)
+                {
+                    TSharedPtr<FJsonObject> WidgetObj = MakeShared<FJsonObject>();
+                    WidgetObj->SetStringField(TEXT("name"), Widget->GetName());
+                    WidgetObj->SetStringField(TEXT("class"), Widget->GetClass()->GetName());
+                    if (UPanelWidget* Parent = Widget->GetParent())
+                    {
+                        WidgetObj->SetStringField(TEXT("parent"), Parent->GetName());
+                    }
+                    WidgetArray.Add(MakeShared<FJsonValueObject>(WidgetObj));
+                }
+            });
+        }
+        Info->SetArrayField(TEXT("widgets"), WidgetArray);
+    }
+
+    return Info;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCreateBlueprintFunction(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString FunctionName;
+    if (!Params->TryGetStringField(TEXT("function_name"), FunctionName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'function_name' parameter"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    if (FUnrealMCPCommonUtils::FindGraphByName(Blueprint, FunctionName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("A graph named '%s' already exists"), *FunctionName));
+    }
+
+    // Pin tanimlarini oku — [{"name": "...", "type": "..."}]
+    struct FPinDef { FString Name; FEdGraphPinType Type; };
+    auto ReadPinDefs = [&Params](const TCHAR* Field, TArray<FPinDef>& OutDefs, FString& OutError) -> bool
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Array;
+        if (!Params->TryGetArrayField(Field, Array))
+        {
+            return true; // yoksa sorun degil
+        }
+        for (const TSharedPtr<FJsonValue>& Value : *Array)
+        {
+            const TSharedPtr<FJsonObject>* Obj;
+            if (!Value->TryGetObject(Obj))
+            {
+                OutError = FString::Printf(TEXT("Entries of '%s' must be objects with 'name' and 'type'"), Field);
+                return false;
+            }
+            FPinDef Def;
+            Def.Name = (*Obj)->GetStringField(TEXT("name"));
+            FString TypeString = (*Obj)->GetStringField(TEXT("type"));
+            if (!FUnrealMCPCommonUtils::ParsePinType(TypeString, Def.Type, OutError))
+            {
+                return false;
+            }
+            OutDefs.Add(MoveTemp(Def));
+        }
+        return true;
+    };
+
+    TArray<FPinDef> Inputs, Outputs;
+    FString PinError;
+    if (!ReadPinDefs(TEXT("inputs"), Inputs, PinError) || !ReadPinDefs(TEXT("outputs"), Outputs, PinError))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(PinError);
+    }
+
+    UEdGraph* NewGraph = FBlueprintEditorUtils::CreateNewGraph(Blueprint, FName(*FunctionName), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+    FBlueprintEditorUtils::AddFunctionGraph<UClass>(Blueprint, NewGraph, /*bIsUserCreated=*/true, nullptr);
+
+    // Giris dugumu — inputs become its output pins
+    UK2Node_FunctionEntry* EntryNode = nullptr;
+    for (UEdGraphNode* Node : NewGraph->Nodes)
+    {
+        EntryNode = Cast<UK2Node_FunctionEntry>(Node);
+        if (EntryNode)
+        {
+            break;
+        }
+    }
+    if (!EntryNode)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Function graph created but entry node is missing"));
+    }
+
+    for (const FPinDef& Input : Inputs)
+    {
+        EntryNode->CreateUserDefinedPin(FName(*Input.Name), Input.Type, EGPD_Output);
+    }
+
+    FString ResultNodeId;
+    if (Outputs.Num() > 0)
+    {
+        UK2Node_FunctionResult* ResultNode = NewObject<UK2Node_FunctionResult>(NewGraph);
+        ResultNode->NodePosX = EntryNode->NodePosX + 400;
+        ResultNode->NodePosY = EntryNode->NodePosY;
+        NewGraph->AddNode(ResultNode, true);
+        ResultNode->CreateNewGuid();
+        ResultNode->PostPlacedNewNode();
+        ResultNode->AllocateDefaultPins();
+
+        for (const FPinDef& Output : Outputs)
+        {
+            ResultNode->CreateUserDefinedPin(FName(*Output.Name), Output.Type, EGPD_Input);
+        }
+
+        // Exec hattini bagla ki fonksiyon derlenebilir olsun
+        FUnrealMCPCommonUtils::ConnectGraphNodes(NewGraph, EntryNode, UEdGraphSchema_K2::PN_Then.ToString(), ResultNode, UEdGraphSchema_K2::PN_Execute.ToString());
+        ResultNodeId = ResultNode->NodeGuid.ToString();
+    }
+
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("function_name"), FunctionName);
+    ResultObj->SetStringField(TEXT("graph_name"), NewGraph->GetName());
+    ResultObj->SetStringField(TEXT("entry_node_id"), EntryNode->NodeGuid.ToString());
+    if (!ResultNodeId.IsEmpty())
+    {
+        ResultObj->SetStringField(TEXT("result_node_id"), ResultNodeId);
+    }
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleAddInterfaceToBlueprint(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString InterfaceName;
+    if (!Params->TryGetStringField(TEXT("interface_name"), InterfaceName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'interface_name' parameter"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    UClass* InterfaceClass = FUnrealMCPCommonUtils::FindClassByName(InterfaceName);
+    if (!InterfaceClass || !InterfaceClass->HasAnyClassFlags(CLASS_Interface))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Interface class not found: %s"), *InterfaceName));
+    }
+
+    if (!FBlueprintEditorUtils::ImplementNewInterface(Blueprint, InterfaceClass->GetClassPathName()))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Failed to implement interface '%s'"), *InterfaceName));
+    }
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("blueprint"), BlueprintName);
+    ResultObj->SetStringField(TEXT("interface"), InterfaceClass->GetName());
+    return ResultObj;
+}

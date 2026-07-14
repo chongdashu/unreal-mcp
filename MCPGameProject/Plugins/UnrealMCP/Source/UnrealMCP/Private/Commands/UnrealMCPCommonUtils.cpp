@@ -25,6 +25,10 @@
 #include "BlueprintActionDatabase.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Engine/LevelScriptBlueprint.h"
+#include "Editor.h"
+#include "UObject/UnrealType.h"
+#include "Engine/UserDefinedStruct.h"
 
 // JSON Utilities
 TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::CreateErrorResponse(const FString& Message)
@@ -153,8 +157,657 @@ UBlueprint* FUnrealMCPCommonUtils::FindBlueprint(const FString& BlueprintName)
 
 UBlueprint* FUnrealMCPCommonUtils::FindBlueprintByName(const FString& BlueprintName)
 {
+    if (BlueprintName.Equals(TEXT("LevelBlueprint"), ESearchCase::IgnoreCase) ||
+        BlueprintName.EndsWith(TEXT("_LevelBlueprint"), ESearchCase::IgnoreCase))
+    {
+        // Try GEditor world first
+        if (GEditor)
+        {
+            UWorld* World = GEditor->GetEditorWorldContext().World();
+            if (World && World->PersistentLevel)
+            {
+                ULevelScriptBlueprint* LevelBP = World->PersistentLevel->GetLevelScriptBlueprint(false);
+                if (LevelBP)
+                {
+                    return LevelBP;
+                }
+            }
+        }
+        // Fallback: GWorld
+        if (GWorld && GWorld->PersistentLevel)
+        {
+            ULevelScriptBlueprint* LevelBP = GWorld->PersistentLevel->GetLevelScriptBlueprint(false);
+            if (LevelBP)
+            {
+                return LevelBP;
+            }
+        }
+        // Last resort: iterate all loaded level script blueprints
+        for (TObjectIterator<ULevelScriptBlueprint> It; It; ++It)
+        {
+            if (IsValid(*It))
+            {
+                return *It;
+            }
+        }
+    }
+
+    // If caller passed a full content path, use it directly.
+    if (BlueprintName.StartsWith(TEXT("/")))
+    {
+        if (UBlueprint* BP = LoadObject<UBlueprint>(nullptr, *BlueprintName))
+        {
+            return BP;
+        }
+    }
+
+    // Search the asset registry for any Blueprint whose short asset name matches.
+    FAssetRegistryModule& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+    TArray<FAssetData> Assets;
+    FARFilter Filter;
+    Filter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
+    Filter.bRecursiveClasses = true;
+    AR.Get().GetAssets(Filter, Assets);
+    for (const FAssetData& Asset : Assets)
+    {
+        if (Asset.AssetName.ToString().Equals(BlueprintName, ESearchCase::IgnoreCase))
+        {
+            return Cast<UBlueprint>(Asset.GetAsset());
+        }
+    }
+
+    // Legacy fallback: try the old hardcoded path.
     FString AssetPath = TEXT("/Game/Blueprints/") + BlueprintName;
     return LoadObject<UBlueprint>(nullptr, *AssetPath);
+}
+
+UClass* FUnrealMCPCommonUtils::FindClassByName(const FString& ClassName)
+{
+    if (ClassName.IsEmpty())
+    {
+        return nullptr;
+    }
+
+    FString Name = ClassName;
+    Name.TrimStartAndEndInline();
+
+    // Tam yol verildiyse — script or content path
+    if (Name.StartsWith(TEXT("/")))
+    {
+        if (UClass* Loaded = LoadObject<UClass>(nullptr, *Name))
+        {
+            return Loaded;
+        }
+        // Content path to a blueprint asset: append _C or load the blueprint itself
+        if (UBlueprint* BP = LoadObject<UBlueprint>(nullptr, *Name))
+        {
+            return BP->GeneratedClass;
+        }
+        FString WithSuffix = Name + TEXT("_C");
+        if (UClass* Loaded = LoadObject<UClass>(nullptr, *WithSuffix))
+        {
+            return Loaded;
+        }
+        return nullptr;
+    }
+
+    // Name may carry a blueprint class suffix already
+    FString BareName = Name;
+    BareName.RemoveFromEnd(TEXT("_C"));
+
+    // Direct lookup, then with standard prefixes
+    TArray<FString> Candidates;
+    Candidates.Add(Name);
+    if (!Name.StartsWith(TEXT("U"))) { Candidates.Add(TEXT("U") + Name); }
+    if (!Name.StartsWith(TEXT("A"))) { Candidates.Add(TEXT("A") + Name); }
+
+    for (const FString& Candidate : Candidates)
+    {
+        if (UClass* Found = FindFirstObject<UClass>(*Candidate, EFindFirstObjectOptions::None))
+        {
+            return Found;
+        }
+    }
+
+    // Try well known script packages (covers classes not yet loaded)
+    static const TCHAR* ScriptPackages[] = {
+        TEXT("/Script/Engine"), TEXT("/Script/CoreUObject"), TEXT("/Script/UMG"),
+        TEXT("/Script/AIModule"), TEXT("/Script/EnhancedInput"), TEXT("/Script/InputCore"),
+        TEXT("/Script/GameplayTasks"), TEXT("/Script/NavigationSystem"), TEXT("/Script/PhysicsCore")
+    };
+    for (const TCHAR* Package : ScriptPackages)
+    {
+        for (const FString& Candidate : { Name, BareName })
+        {
+            FString StrippedCandidate = Candidate;
+            // Script paths use the reflected name without the C++ prefix
+            if (StrippedCandidate.Len() > 1 && (StrippedCandidate[0] == TEXT('U') || StrippedCandidate[0] == TEXT('A')) && FChar::IsUpper(StrippedCandidate[1]))
+            {
+                // keep as-is too; try both stripped and unstripped below
+            }
+            FString Path = FString::Printf(TEXT("%s.%s"), Package, *StrippedCandidate);
+            if (UClass* Loaded = LoadObject<UClass>(nullptr, *Path))
+            {
+                return Loaded;
+            }
+        }
+    }
+
+    // Prefixed names: /Script paths never carry U/A prefixes, retry stripped
+    if (Name.Len() > 1 && (Name[0] == TEXT('U') || Name[0] == TEXT('A')) && FChar::IsUpper(Name[1]))
+    {
+        FString Stripped = Name.Mid(1);
+        for (const TCHAR* Package : ScriptPackages)
+        {
+            FString Path = FString::Printf(TEXT("%s.%s"), Package, *Stripped);
+            if (UClass* Loaded = LoadObject<UClass>(nullptr, *Path))
+            {
+                return Loaded;
+            }
+        }
+    }
+
+    // Son care: blueprint asset adi olabilir — resolve through the asset registry
+    if (UBlueprint* BP = FindBlueprintByName(BareName))
+    {
+        return BP->GeneratedClass;
+    }
+
+    return nullptr;
+}
+
+UEdGraph* FUnrealMCPCommonUtils::FindGraphByName(UBlueprint* Blueprint, const FString& GraphName)
+{
+    if (!Blueprint)
+    {
+        return nullptr;
+    }
+
+    if (GraphName.IsEmpty() || GraphName.Equals(TEXT("EventGraph"), ESearchCase::IgnoreCase))
+    {
+        return FindOrCreateEventGraph(Blueprint);
+    }
+
+    TArray<UEdGraph*> AllGraphs;
+    Blueprint->GetAllGraphs(AllGraphs);
+    for (UEdGraph* Graph : AllGraphs)
+    {
+        if (Graph && Graph->GetName().Equals(GraphName, ESearchCase::IgnoreCase))
+        {
+            return Graph;
+        }
+    }
+
+    return nullptr;
+}
+
+UEdGraphNode* FUnrealMCPCommonUtils::FindNodeByGuid(UBlueprint* Blueprint, const FString& NodeGuid, const FString& GraphName, UEdGraph** OutGraph)
+{
+    if (!Blueprint)
+    {
+        return nullptr;
+    }
+
+    TArray<UEdGraph*> GraphsToSearch;
+    if (!GraphName.IsEmpty())
+    {
+        if (UEdGraph* Graph = FindGraphByName(Blueprint, GraphName))
+        {
+            GraphsToSearch.Add(Graph);
+        }
+    }
+    else
+    {
+        Blueprint->GetAllGraphs(GraphsToSearch);
+    }
+
+    for (UEdGraph* Graph : GraphsToSearch)
+    {
+        if (!Graph)
+        {
+            continue;
+        }
+        for (UEdGraphNode* Node : Graph->Nodes)
+        {
+            if (Node && Node->NodeGuid.ToString() == NodeGuid)
+            {
+                if (OutGraph)
+                {
+                    *OutGraph = Graph;
+                }
+                return Node;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+bool FUnrealMCPCommonUtils::ParsePinType(const FString& TypeString, FEdGraphPinType& OutPinType, FString& OutError)
+{
+    FString Type = TypeString;
+    Type.TrimStartAndEndInline();
+
+    OutPinType = FEdGraphPinType();
+
+    // Dizi sozdizimi — "Array<Inner>" or "Inner[]"
+    if (Type.StartsWith(TEXT("Array<"), ESearchCase::IgnoreCase) && Type.EndsWith(TEXT(">")))
+    {
+        FString Inner = Type.Mid(6, Type.Len() - 7);
+        if (!ParsePinType(Inner, OutPinType, OutError))
+        {
+            return false;
+        }
+        OutPinType.ContainerType = EPinContainerType::Array;
+        return true;
+    }
+    if (Type.EndsWith(TEXT("[]")))
+    {
+        FString Inner = Type.LeftChop(2);
+        if (!ParsePinType(Inner, OutPinType, OutError))
+        {
+            return false;
+        }
+        OutPinType.ContainerType = EPinContainerType::Array;
+        return true;
+    }
+
+    auto Is = [&Type](const TCHAR* Name) { return Type.Equals(Name, ESearchCase::IgnoreCase); };
+
+    if (Is(TEXT("Boolean")) || Is(TEXT("Bool")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+        return true;
+    }
+    if (Is(TEXT("Byte")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Byte;
+        return true;
+    }
+    if (Is(TEXT("Integer")) || Is(TEXT("Int")) || Is(TEXT("Int32")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Int;
+        return true;
+    }
+    if (Is(TEXT("Integer64")) || Is(TEXT("Int64")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Int64;
+        return true;
+    }
+    if (Is(TEXT("Float")) || Is(TEXT("Double")) || Is(TEXT("Real")))
+    {
+        // Blueprint reals are doubles since UE5
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Real;
+        OutPinType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+        return true;
+    }
+    if (Is(TEXT("Name")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Name;
+        return true;
+    }
+    if (Is(TEXT("String")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_String;
+        return true;
+    }
+    if (Is(TEXT("Text")))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Text;
+        return true;
+    }
+
+    // Yaygin motor structlari
+    UScriptStruct* KnownStruct = nullptr;
+    if (Is(TEXT("Vector")))            { KnownStruct = TBaseStructure<FVector>::Get(); }
+    else if (Is(TEXT("Vector2D")))     { KnownStruct = TBaseStructure<FVector2D>::Get(); }
+    else if (Is(TEXT("Rotator")))      { KnownStruct = TBaseStructure<FRotator>::Get(); }
+    else if (Is(TEXT("Transform")))    { KnownStruct = TBaseStructure<FTransform>::Get(); }
+    else if (Is(TEXT("Color")))        { KnownStruct = TBaseStructure<FColor>::Get(); }
+    else if (Is(TEXT("LinearColor")))  { KnownStruct = TBaseStructure<FLinearColor>::Get(); }
+
+    if (KnownStruct)
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Struct;
+        OutPinType.PinSubCategoryObject = KnownStruct;
+        return true;
+    }
+
+    // Explicit reference kinds: "Object:<class>", "Class:<class>", "SoftObject:<class>", "SoftClass:<class>"
+    FString Kind, Target;
+    if (Type.Split(TEXT(":"), &Kind, &Target))
+    {
+        Kind.TrimStartAndEndInline();
+        Target.TrimStartAndEndInline();
+        UClass* TargetClass = FindClassByName(Target);
+        if (!TargetClass)
+        {
+            OutError = FString::Printf(TEXT("Could not resolve class '%s'"), *Target);
+            return false;
+        }
+        OutPinType.PinSubCategoryObject = TargetClass;
+        if (Kind.Equals(TEXT("Object"), ESearchCase::IgnoreCase))        { OutPinType.PinCategory = UEdGraphSchema_K2::PC_Object; }
+        else if (Kind.Equals(TEXT("Class"), ESearchCase::IgnoreCase))     { OutPinType.PinCategory = UEdGraphSchema_K2::PC_Class; }
+        else if (Kind.Equals(TEXT("SoftObject"), ESearchCase::IgnoreCase)){ OutPinType.PinCategory = UEdGraphSchema_K2::PC_SoftObject; }
+        else if (Kind.Equals(TEXT("SoftClass"), ESearchCase::IgnoreCase)) { OutPinType.PinCategory = UEdGraphSchema_K2::PC_SoftClass; }
+        else
+        {
+            OutError = FString::Printf(TEXT("Unknown reference kind '%s' (use Object/Class/SoftObject/SoftClass)"), *Kind);
+            return false;
+        }
+        return true;
+    }
+
+    // Adiyla struct arama — user defined ve native structlar
+    FString StructName = Type;
+    StructName.RemoveFromStart(TEXT("F"));
+    UScriptStruct* FoundStruct = FindFirstObject<UScriptStruct>(*Type, EFindFirstObjectOptions::None);
+    if (!FoundStruct)
+    {
+        FoundStruct = FindFirstObject<UScriptStruct>(*StructName, EFindFirstObjectOptions::None);
+    }
+    if (!FoundStruct && Type.StartsWith(TEXT("/")))
+    {
+        FoundStruct = LoadObject<UScriptStruct>(nullptr, *Type);
+    }
+    if (FoundStruct)
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Struct;
+        OutPinType.PinSubCategoryObject = FoundStruct;
+        return true;
+    }
+
+    // Enum by name
+    if (UEnum* FoundEnum = FindFirstObject<UEnum>(*Type, EFindFirstObjectOptions::None))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Byte;
+        OutPinType.PinSubCategoryObject = FoundEnum;
+        return true;
+    }
+
+    // Fallback: any class name becomes an object reference
+    if (UClass* FoundClass = FindClassByName(Type))
+    {
+        OutPinType.PinCategory = UEdGraphSchema_K2::PC_Object;
+        OutPinType.PinSubCategoryObject = FoundClass;
+        return true;
+    }
+
+    OutError = FString::Printf(TEXT("Unknown type: %s"), *TypeString);
+    return false;
+}
+
+FString FUnrealMCPCommonUtils::PinTypeToString(const FEdGraphPinType& PinType)
+{
+    FString Base = PinType.PinCategory.ToString();
+    if (PinType.PinSubCategoryObject.IsValid())
+    {
+        Base = FString::Printf(TEXT("%s:%s"), *Base, *PinType.PinSubCategoryObject->GetName());
+    }
+    else if (!PinType.PinSubCategory.IsNone())
+    {
+        Base = FString::Printf(TEXT("%s:%s"), *Base, *PinType.PinSubCategory.ToString());
+    }
+    if (PinType.ContainerType == EPinContainerType::Array) { Base = FString::Printf(TEXT("Array<%s>"), *Base); }
+    else if (PinType.ContainerType == EPinContainerType::Set) { Base = FString::Printf(TEXT("Set<%s>"), *Base); }
+    else if (PinType.ContainerType == EPinContainerType::Map) { Base = FString::Printf(TEXT("Map<%s>"), *Base); }
+    if (PinType.bIsReference) { Base += TEXT("&"); }
+    return Base;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::PinToJson(UEdGraphPin* Pin)
+{
+    TSharedPtr<FJsonObject> PinObj = MakeShared<FJsonObject>();
+    if (!Pin)
+    {
+        return PinObj;
+    }
+
+    PinObj->SetStringField(TEXT("name"), Pin->PinName.ToString());
+    PinObj->SetStringField(TEXT("display_name"), Pin->GetDisplayName().ToString());
+    PinObj->SetStringField(TEXT("direction"), Pin->Direction == EGPD_Input ? TEXT("input") : TEXT("output"));
+    PinObj->SetStringField(TEXT("type"), PinTypeToString(Pin->PinType));
+    PinObj->SetBoolField(TEXT("is_exec"), Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec);
+    PinObj->SetBoolField(TEXT("is_hidden"), Pin->bHidden);
+
+    if (!Pin->DefaultValue.IsEmpty())
+    {
+        PinObj->SetStringField(TEXT("default_value"), Pin->DefaultValue);
+    }
+    if (Pin->DefaultObject)
+    {
+        PinObj->SetStringField(TEXT("default_object"), Pin->DefaultObject->GetPathName());
+    }
+    if (!Pin->DefaultTextValue.IsEmpty())
+    {
+        PinObj->SetStringField(TEXT("default_text"), Pin->DefaultTextValue.ToString());
+    }
+
+    TArray<TSharedPtr<FJsonValue>> Links;
+    for (UEdGraphPin* Linked : Pin->LinkedTo)
+    {
+        if (Linked && Linked->GetOwningNode())
+        {
+            TSharedPtr<FJsonObject> LinkObj = MakeShared<FJsonObject>();
+            LinkObj->SetStringField(TEXT("node_id"), Linked->GetOwningNode()->NodeGuid.ToString());
+            LinkObj->SetStringField(TEXT("pin"), Linked->PinName.ToString());
+            Links.Add(MakeShared<FJsonValueObject>(LinkObj));
+        }
+    }
+    PinObj->SetArrayField(TEXT("connections"), Links);
+
+    return PinObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::NodeToJson(UEdGraphNode* Node, bool bIncludePins)
+{
+    TSharedPtr<FJsonObject> NodeObj = MakeShared<FJsonObject>();
+    if (!Node)
+    {
+        return NodeObj;
+    }
+
+    NodeObj->SetStringField(TEXT("node_id"), Node->NodeGuid.ToString());
+    NodeObj->SetStringField(TEXT("node_class"), Node->GetClass()->GetName());
+    NodeObj->SetStringField(TEXT("title"), Node->GetNodeTitle(ENodeTitleType::ListView).ToString());
+    TArray<TSharedPtr<FJsonValue>> Pos;
+    Pos.Add(MakeShared<FJsonValueNumber>(Node->NodePosX));
+    Pos.Add(MakeShared<FJsonValueNumber>(Node->NodePosY));
+    NodeObj->SetArrayField(TEXT("position"), Pos);
+
+    if (!Node->NodeComment.IsEmpty())
+    {
+        NodeObj->SetStringField(TEXT("comment"), Node->NodeComment);
+    }
+
+    // Node turune ozel faydali alanlar
+    if (UK2Node_Event* EventNode = Cast<UK2Node_Event>(Node))
+    {
+        NodeObj->SetStringField(TEXT("event_name"), EventNode->EventReference.GetMemberName().ToString());
+    }
+    else if (UK2Node_CallFunction* FuncNode = Cast<UK2Node_CallFunction>(Node))
+    {
+        NodeObj->SetStringField(TEXT("function_name"), FuncNode->FunctionReference.GetMemberName().ToString());
+        if (UClass* MemberClass = FuncNode->FunctionReference.GetMemberParentClass())
+        {
+            NodeObj->SetStringField(TEXT("function_owner"), MemberClass->GetName());
+        }
+    }
+    else if (UK2Node_VariableGet* GetNode = Cast<UK2Node_VariableGet>(Node))
+    {
+        NodeObj->SetStringField(TEXT("variable_name"), GetNode->VariableReference.GetMemberName().ToString());
+    }
+    else if (UK2Node_VariableSet* SetNode = Cast<UK2Node_VariableSet>(Node))
+    {
+        NodeObj->SetStringField(TEXT("variable_name"), SetNode->VariableReference.GetMemberName().ToString());
+    }
+
+    if (bIncludePins)
+    {
+        TArray<TSharedPtr<FJsonValue>> PinArray;
+        for (UEdGraphPin* Pin : Node->Pins)
+        {
+            PinArray.Add(MakeShared<FJsonValueObject>(PinToJson(Pin)));
+        }
+        NodeObj->SetArrayField(TEXT("pins"), PinArray);
+    }
+
+    return NodeObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::GraphToJson(UEdGraph* Graph, bool bIncludeNodes)
+{
+    TSharedPtr<FJsonObject> GraphObj = MakeShared<FJsonObject>();
+    if (!Graph)
+    {
+        return GraphObj;
+    }
+
+    GraphObj->SetStringField(TEXT("graph_name"), Graph->GetName());
+    GraphObj->SetStringField(TEXT("schema"), Graph->Schema ? Graph->Schema->GetName() : TEXT(""));
+    GraphObj->SetNumberField(TEXT("node_count"), Graph->Nodes.Num());
+
+    if (bIncludeNodes)
+    {
+        TArray<TSharedPtr<FJsonValue>> NodeArray;
+        for (UEdGraphNode* Node : Graph->Nodes)
+        {
+            if (Node)
+            {
+                NodeArray.Add(MakeShared<FJsonValueObject>(NodeToJson(Node, true)));
+            }
+        }
+        GraphObj->SetArrayField(TEXT("nodes"), NodeArray);
+    }
+
+    return GraphObj;
+}
+
+bool FUnrealMCPCommonUtils::SetPinDefault(UEdGraphPin* Pin, const TSharedPtr<FJsonValue>& Value, FString& OutError)
+{
+    if (!Pin || !Value.IsValid())
+    {
+        OutError = TEXT("Invalid pin or value");
+        return false;
+    }
+
+    UEdGraphNode* Node = Pin->GetOwningNode();
+    const UEdGraphSchema_K2* Schema = Node && Node->GetGraph() ? Cast<const UEdGraphSchema_K2>(Node->GetGraph()->GetSchema()) : nullptr;
+
+    // Object/class referanslari — resolve and set as default object
+    if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Class ||
+        Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Object)
+    {
+        if (Value->Type != EJson::String)
+        {
+            OutError = TEXT("Object/class pins take a string (class name or asset path)");
+            return false;
+        }
+        const FString RefString = Value->AsString();
+        UObject* DefaultObject = nullptr;
+        if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Class)
+        {
+            DefaultObject = FindClassByName(RefString);
+        }
+        else
+        {
+            DefaultObject = LoadObject<UObject>(nullptr, *RefString);
+        }
+        if (!DefaultObject)
+        {
+            OutError = FString::Printf(TEXT("Could not resolve reference '%s'"), *RefString);
+            return false;
+        }
+        if (Schema)
+        {
+            Schema->TrySetDefaultObject(*Pin, DefaultObject);
+            if (Pin->DefaultObject != DefaultObject)
+            {
+                OutError = FString::Printf(TEXT("Schema rejected default object '%s' for pin '%s'"), *RefString, *Pin->PinName.ToString());
+                return false;
+            }
+        }
+        else
+        {
+            Pin->DefaultObject = DefaultObject;
+        }
+        return true;
+    }
+
+    // JSON degerini pin'in bekledigi literal stringe cevir
+    FString Literal;
+    switch (Value->Type)
+    {
+        case EJson::Boolean:
+            Literal = Value->AsBool() ? TEXT("true") : TEXT("false");
+            break;
+        case EJson::Number:
+            if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Int ||
+                Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Int64 ||
+                Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Byte)
+            {
+                Literal = FString::Printf(TEXT("%lld"), (int64)FMath::RoundToDouble(Value->AsNumber()));
+            }
+            else
+            {
+                Literal = FString::SanitizeFloat(Value->AsNumber());
+            }
+            break;
+        case EJson::String:
+            Literal = Value->AsString();
+            break;
+        case EJson::Array:
+        {
+            const TArray<TSharedPtr<FJsonValue>>& Arr = Value->AsArray();
+            UObject* SubObj = Pin->PinType.PinSubCategoryObject.Get();
+            if (Arr.Num() == 3 && SubObj == TBaseStructure<FVector>::Get())
+            {
+                Literal = FString::Printf(TEXT("(X=%f,Y=%f,Z=%f)"), Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber());
+            }
+            else if (Arr.Num() == 3 && SubObj == TBaseStructure<FRotator>::Get())
+            {
+                Literal = FString::Printf(TEXT("(Pitch=%f,Yaw=%f,Roll=%f)"), Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber());
+            }
+            else if (Arr.Num() == 2 && SubObj == TBaseStructure<FVector2D>::Get())
+            {
+                Literal = FString::Printf(TEXT("(X=%f,Y=%f)"), Arr[0]->AsNumber(), Arr[1]->AsNumber());
+            }
+            else if (Arr.Num() == 4 && SubObj == TBaseStructure<FLinearColor>::Get())
+            {
+                Literal = FString::Printf(TEXT("(R=%f,G=%f,B=%f,A=%f)"), Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber(), Arr[3]->AsNumber());
+            }
+            else
+            {
+                OutError = FString::Printf(TEXT("Unsupported array default for pin '%s' (%s)"), *Pin->PinName.ToString(), *PinTypeToString(Pin->PinType));
+                return false;
+            }
+            break;
+        }
+        default:
+            OutError = TEXT("Unsupported JSON value type for pin default");
+            return false;
+    }
+
+    if (Schema)
+    {
+        Schema->TrySetDefaultValue(*Pin, Literal);
+        // TrySetDefaultValue silently rejects invalid literals; verify it stuck
+        if (!Pin->DefaultValue.Equals(Literal) && !Pin->GetDefaultAsString().Equals(Literal))
+        {
+            // Bazi kategoriler literali normalize eder (bool/float) — tekrar dene basit karsilastirmayla
+            if (Pin->DefaultValue.IsEmpty())
+            {
+                OutError = FString::Printf(TEXT("Schema rejected default '%s' for pin '%s' (%s)"), *Literal, *Pin->PinName.ToString(), *PinTypeToString(Pin->PinType));
+                return false;
+            }
+        }
+    }
+    else
+    {
+        Pin->DefaultValue = Literal;
+    }
+
+    return true;
 }
 
 UEdGraph* FUnrealMCPCommonUtils::FindOrCreateEventGraph(UBlueprint* Blueprint)
@@ -352,13 +1005,25 @@ bool FUnrealMCPCommonUtils::ConnectGraphNodes(UEdGraph* Graph, UEdGraphNode* Sou
     
     UEdGraphPin* SourcePin = FindPin(SourceNode, SourcePinName, EGPD_Output);
     UEdGraphPin* TargetPin = FindPin(TargetNode, TargetPinName, EGPD_Input);
-    
+
     if (SourcePin && TargetPin)
     {
+        // Semadan gecir — validates the link and inserts conversion nodes when needed
+        if (const UEdGraphSchema* Schema = Graph->GetSchema())
+        {
+            if (Schema->TryCreateConnection(SourcePin, TargetPin))
+            {
+                return true;
+            }
+            const FPinConnectionResponse Response = Schema->CanCreateConnection(SourcePin, TargetPin);
+            UE_LOG(LogTemp, Warning, TEXT("ConnectGraphNodes: schema refused %s -> %s: %s"),
+                *SourcePin->PinName.ToString(), *TargetPin->PinName.ToString(), *Response.Message.ToString());
+            return false;
+        }
         SourcePin->MakeLinkTo(TargetPin);
         return true;
     }
-    
+
     return false;
 }
 
