@@ -11,6 +11,30 @@ from mcp.server.fastmcp import FastMCP, Context
 # Get logger
 logger = logging.getLogger("UnrealMCP")
 
+def _send(command: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Send a command to Unreal and normalize the error paths."""
+    from unreal_mcp_server import get_unreal_connection
+
+    try:
+        unreal = get_unreal_connection()
+        if not unreal:
+            logger.error("Failed to connect to Unreal Engine")
+            return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+        logger.info(f"{command} params: {params}")
+        response = unreal.send_command(command, params)
+
+        if not response:
+            logger.error("No response from Unreal Engine")
+            return {"success": False, "message": "No response from Unreal Engine"}
+
+        logger.info(f"{command} response: {response}")
+        return response
+    except Exception as e:
+        error_msg = f"Error running {command}: {e}"
+        logger.error(error_msg)
+        return {"success": False, "message": error_msg}
+
 def register_blueprint_tools(mcp: FastMCP):
     """Register Blueprint tools with the MCP server."""
     
@@ -18,34 +42,113 @@ def register_blueprint_tools(mcp: FastMCP):
     def create_blueprint(
         ctx: Context,
         name: str,
-        parent_class: str
+        parent_class: str,
+        path: str = "",
+        blueprint_type: str = ""
     ) -> Dict[str, Any]:
-        """Create a new Blueprint class."""
-        # Import inside function to avoid circular imports
-        from unreal_mcp_server import get_unreal_connection
-        
-        try:
-            unreal = get_unreal_connection()
-            if not unreal:
-                logger.error("Failed to connect to Unreal Engine")
-                return {"success": False, "message": "Failed to connect to Unreal Engine"}
-                
-            response = unreal.send_command("create_blueprint", {
-                "name": name,
-                "parent_class": parent_class
-            })
-            
-            if not response:
-                logger.error("No response from Unreal Engine")
-                return {"success": False, "message": "No response from Unreal Engine"}
-            
-            logger.info(f"Blueprint creation response: {response}")
-            return response or {}
-            
-        except Exception as e:
-            error_msg = f"Error creating blueprint: {e}"
-            logger.error(error_msg)
-            return {"success": False, "message": error_msg}
+        """
+        Create a new Blueprint class.
+
+        Args:
+            name: Blueprint asset name, or a full path like /Game/Characters/BP_Hero
+            parent_class: Any native or blueprint class - accepts bare names (Character),
+                          script paths (/Script/Engine.GameModeBase) or content paths
+                          (/Game/Blueprints/BP_Base)
+            path: Optional content folder (default /Game/Blueprints when name is bare)
+            blueprint_type: Optional - "Interface", "FunctionLibrary" or "MacroLibrary"
+                            for non-actor blueprint assets
+
+        Returns:
+            Information about the created blueprint (name, path, parent_class)
+        """
+        params = {"name": name, "parent_class": parent_class}
+        if path:
+            params["path"] = path
+        if blueprint_type:
+            params["blueprint_type"] = blueprint_type
+        return _send("create_blueprint", params)
+
+    @mcp.tool()
+    def search_blueprints(
+        ctx: Context,
+        name: str = "",
+        path: str = "/Game",
+        limit: int = 100
+    ) -> Dict[str, Any]:
+        """
+        List/search blueprint assets of every kind (actor, widget, anim, interface...).
+
+        Args:
+            name: Optional substring filter on the asset name
+            path: Content path to search under (default /Game)
+            limit: Maximum number of results
+
+        Returns:
+            Array of blueprints with name, path, asset_class and parent class info
+        """
+        return _send("search_blueprints", {"name": name, "path": path, "limit": limit})
+
+    @mcp.tool()
+    def get_blueprint_info(
+        ctx: Context,
+        blueprint_name: str
+    ) -> Dict[str, Any]:
+        """
+        Read the full structure of any blueprint: parent class, type, compile status,
+        graphs (event/function/macro/delegate), variables, interfaces, component
+        hierarchy, and the widget tree for widget blueprints.
+
+        Args:
+            blueprint_name: Name or /Game path of the blueprint (also "LevelBlueprint")
+
+        Returns:
+            Structured description of the blueprint
+        """
+        return _send("get_blueprint_info", {"blueprint_name": blueprint_name})
+
+    @mcp.tool()
+    def create_blueprint_function(
+        ctx: Context,
+        blueprint_name: str,
+        function_name: str,
+        inputs: List[Dict[str, str]] = None,
+        outputs: List[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        """
+        Create a new function graph in a blueprint, with typed inputs and outputs.
+
+        Args:
+            blueprint_name: Name or path of the target Blueprint
+            inputs: e.g. [{"name": "Damage", "type": "Float"}, {"name": "Instigator", "type": "Object:Actor"}]
+            outputs: e.g. [{"name": "Survived", "type": "Boolean"}]
+
+        Returns:
+            The new graph name plus entry/result node IDs for wiring nodes into the function
+        """
+        return _send("create_blueprint_function", {
+            "blueprint_name": blueprint_name,
+            "function_name": function_name,
+            "inputs": inputs or [],
+            "outputs": outputs or []
+        })
+
+    @mcp.tool()
+    def add_interface_to_blueprint(
+        ctx: Context,
+        blueprint_name: str,
+        interface_name: str
+    ) -> Dict[str, Any]:
+        """
+        Make a blueprint implement an interface (native or blueprint interface asset).
+
+        Args:
+            blueprint_name: Name or path of the target Blueprint
+            interface_name: Interface class name or path (e.g. /Game/BPI_Damageable)
+        """
+        return _send("add_interface_to_blueprint", {
+            "blueprint_name": blueprint_name,
+            "interface_name": interface_name
+        })
     
     @mcp.tool()
     def add_component_to_blueprint(
