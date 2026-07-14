@@ -25,6 +25,8 @@
 #include "BlueprintActionDatabase.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Engine/LevelScriptBlueprint.h"
+#include "Editor.h"
 
 // JSON Utilities
 TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::CreateErrorResponse(const FString& Message)
@@ -153,6 +155,41 @@ UBlueprint* FUnrealMCPCommonUtils::FindBlueprint(const FString& BlueprintName)
 
 UBlueprint* FUnrealMCPCommonUtils::FindBlueprintByName(const FString& BlueprintName)
 {
+    if (BlueprintName.Equals(TEXT("LevelBlueprint"), ESearchCase::IgnoreCase) ||
+        BlueprintName.EndsWith(TEXT("_LevelBlueprint"), ESearchCase::IgnoreCase))
+    {
+        // Try GEditor world first
+        if (GEditor)
+        {
+            UWorld* World = GEditor->GetEditorWorldContext().World();
+            if (World && World->PersistentLevel)
+            {
+                ULevelScriptBlueprint* LevelBP = World->PersistentLevel->GetLevelScriptBlueprint(false);
+                if (LevelBP)
+                {
+                    return LevelBP;
+                }
+            }
+        }
+        // Fallback: GWorld
+        if (GWorld && GWorld->PersistentLevel)
+        {
+            ULevelScriptBlueprint* LevelBP = GWorld->PersistentLevel->GetLevelScriptBlueprint(false);
+            if (LevelBP)
+            {
+                return LevelBP;
+            }
+        }
+        // Last resort: iterate all loaded level script blueprints
+        for (TObjectIterator<ULevelScriptBlueprint> It; It; ++It)
+        {
+            if (IsValid(*It))
+            {
+                return *It;
+            }
+        }
+    }
+
     FString AssetPath = TEXT("/Game/Blueprints/") + BlueprintName;
     return LoadObject<UBlueprint>(nullptr, *AssetPath);
 }
