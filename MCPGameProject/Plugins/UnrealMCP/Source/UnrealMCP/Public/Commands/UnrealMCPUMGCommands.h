@@ -79,4 +79,19 @@ private:
      * @return JSON response with the binding details
      */
     TSharedPtr<FJsonObject> HandleSetTextBlockBinding(const TSharedPtr<FJsonObject>& Params);
+
+    /**
+     * Add any UWidget subclass to a Widget Blueprint by class name.
+     * @param Params - "widget_name" (blueprint), "element_name" (new widget),
+     *                "widget_type" (any UWidget class, e.g. Image/VerticalBox/CheckBox/Slider),
+     *                optional "parent_name" (panel to nest under), "position"/"size" for canvas slots.
+     */
+    TSharedPtr<FJsonObject> HandleAddWidgetToWidget(const TSharedPtr<FJsonObject>& Params);
+
+    /**
+     * Set any property on any widget in a Widget Blueprint's tree.
+     * @param Params - "widget_name" (blueprint), "element_name" (target widget),
+     *                "property_name", "property_value".
+     */
+    TSharedPtr<FJsonObject> HandleSetWidgetProperty(const TSharedPtr<FJsonObject>& Params);
 }; 
